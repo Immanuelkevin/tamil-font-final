@@ -295,51 +295,57 @@ async def get_template():
 
 @app.post("/api/generate-font")
 async def generate_font(request: Request, template: UploadFile = File(...)):
-    with open("temp_upload.png", "wb") as f:
-        f.write(await template.read())
-        
-    img_check = Image.open("temp_upload.png")
-    if img_check.height < 2000:
-        actual_chars = legacy_30_chars
-    else:
-        actual_chars = tamil_chars
-        
-    positions = get_template_positions(actual_chars)
-    print(f"Extracting characters from uploaded template...")
-    success = extract_and_vectorize("temp_upload.png", positions)
-    
-    if not success:
-        return JSONResponse(status_code=400, content={"error": "Invalid template image uploaded."})
-        
-    print("Building TTF font...")
-    font_success = build_font()
-    if not font_success:
-        return JSONResponse(status_code=500, content={"error": "Error compiling font."})
-    
-    # Validate the generated font file
+    print(f"Received font generation request: {template.filename}")
     try:
-        from fontTools.ttLib import TTFont as _TTFont
-        _t = _TTFont("output_font/TamilHandwritten.ttf")
-        _glyphs = len(_t.getGlyphOrder())
-        _t.close()
-        print(f"Post-build validation: {_glyphs} glyphs found.")
-    except Exception as _e:
-        print(f"Post-build validation ERROR: {_e}")
-        return JSONResponse(status_code=500, content={"error": f"Generated font is corrupt: {str(_e)}"})
+        with open("temp_upload.png", "wb") as f:
+            f.write(await template.read())
+            
+        img_check = Image.open("temp_upload.png")
+        print(f"Uploaded image size: {img_check.size}")
         
-    # Copy to public folder
-    try:
-        os.makedirs("public", exist_ok=True)
-        shutil.copy("output_font/TamilHandwritten.ttf", "public/TamilHandwritten.ttf")
-        print("Font copied to public/TamilHandwritten.ttf")
+        if img_check.height > 2500:
+            print("Full Tamil template detected (247 chars)")
+            actual_chars = tamil_chars
+        else:
+            print("Legacy/Small template detected (30 chars)")
+            actual_chars = legacy_30_chars
+            
+        positions = get_template_positions(actual_chars)
+        success = extract_and_vectorize("temp_upload.png", positions)
+        
+        if not success:
+            return JSONResponse(status_code=400, content={"error": "Failed to extract characters. Ensure the template is clear."})
+            
+        print("Compiling font...")
+        font_success = build_font()
+        if not font_success:
+            return JSONResponse(status_code=500, content={"error": "Font compiler failed. Check server logs."})
+        
+        try:
+            from fontTools.ttLib import TTFont as _TTFont
+            _t = _TTFont("output_font/TamilHandwritten.ttf")
+            _glyphs = len(_t.getGlyphOrder())
+            _t.close()
+            print(f"Post-build validation: {_glyphs} glyphs found.")
+        except Exception as _e:
+            return JSONResponse(status_code=500, content={"error": f"Font validation failed: {str(_e)}"})
+            
+        try:
+            os.makedirs("public", exist_ok=True)
+            shutil.copy("output_font/TamilHandwritten.ttf", "public/TamilHandwritten.ttf")
+        except: pass
+            
+        base_url = str(request.base_url).rstrip("/")
+        if "render.com" in base_url:
+            base_url = base_url.replace("http://", "https://")
+            
+        return {"fontUrl": f"{base_url}/api/fonts/TamilHandwritten.ttf", "fontName": "TamilHand-Final"}
+
     except Exception as e:
-        print(f"Warning: Failed to copy font to public: {e}")
-        
-    base_url = str(request.base_url).rstrip("/")
-    if "render.com" in base_url and not base_url.startswith("https"):
-        base_url = base_url.replace("http://", "https://")
-        
-    return {"fontUrl": f"{base_url}/api/fonts/TamilHandwritten.ttf", "fontName": "TamilHand-Final"}
+        print(f"CRITICAL ERROR: {str(e)}")
+        import traceback; traceback.print_exc()
+        return JSONResponse(status_code=500, content={"error": f"Internal Server Error: {str(e)}"})
+
 
 @app.get("/api/fonts/{filename}")
 async def get_font(filename: str):
