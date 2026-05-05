@@ -293,58 +293,103 @@ async def get_template():
         create_template_image("template.png", tamil_chars)
         return FileResponse("template.png", media_type="image/png", filename="tamil-font-template.png")
 
+@app.get("/api/debug-test")
+async def debug_test():
+    """Self-test to see if OpenCV and FontTools are working on Render."""
+    results = {"steps": {}}
+    try:
+        # 1. Check Directories
+        os.makedirs("output_font", exist_ok=True)
+        results["steps"]["directories"] = "OK"
+        
+        # 2. Check OpenCV
+        try:
+            dummy = np.zeros((100, 100), dtype=np.uint8)
+            _, thresh = cv2.threshold(dummy, 127, 255, cv2.THRESH_BINARY)
+            results["steps"]["opencv"] = "OK"
+        except Exception as e:
+            results["steps"]["opencv"] = f"FAILED: {str(e)}"
+            
+        # 3. Check FontTools
+        try:
+            from fontTools.ttLib import TTFont
+            results["steps"]["fonttools"] = "OK"
+        except Exception as e:
+            results["steps"]["fonttools"] = f"FAILED: {str(e)}"
+            
+        # 4. Check PIL
+        try:
+            img = Image.new('RGB', (100, 100), color='white')
+            img.save("test_pil.png")
+            results["steps"]["pil"] = "OK"
+        except Exception as e:
+            results["steps"]["pil"] = f"FAILED: {str(e)}"
+
+        return {"status": "debug_complete", "results": results}
+    except Exception as e:
+        return {"status": "error", "message": str(e)}
+
 @app.post("/api/generate-font")
 async def generate_font(request: Request, template: UploadFile = File(...)):
     print(f"Received font generation request: {template.filename}")
+    # Ensure workspace is clean and ready
+    os.makedirs("output_font", exist_ok=True)
+    os.makedirs("extracted_images", exist_ok=True)
+    
     try:
+        content = await template.read()
+        if not content:
+            return JSONResponse(status_code=400, content={"error": "Empty file uploaded."})
+            
         with open("temp_upload.png", "wb") as f:
-            f.write(await template.read())
+            f.write(content)
             
         img_check = Image.open("temp_upload.png")
         print(f"Uploaded image size: {img_check.size}")
         
+        # Determine template type
         if img_check.height > 2500:
-            print("Full Tamil template detected (247 chars)")
             actual_chars = tamil_chars
         else:
-            print("Legacy/Small template detected (30 chars)")
             actual_chars = legacy_30_chars
             
         positions = get_template_positions(actual_chars)
-        success = extract_and_vectorize("temp_upload.png", positions)
+        print(f"Starting extraction for {len(actual_chars)} characters...")
         
+        success = extract_and_vectorize("temp_upload.png", positions)
         if not success:
-            return JSONResponse(status_code=400, content={"error": "Failed to extract characters. Ensure the template is clear."})
+            return JSONResponse(status_code=400, content={"error": "Character extraction failed. Ensure your image is not too dark or blurry."})
             
-        print("Compiling font...")
+        print("Compiling TTF font...")
         font_success = build_font()
         if not font_success:
-            return JSONResponse(status_code=500, content={"error": "Font compiler failed. Check server logs."})
+            return JSONResponse(status_code=500, content={"error": "TTF Compilation failed. This usually happens if handwriting is too faint."})
         
-        try:
-            from fontTools.ttLib import TTFont as _TTFont
-            _t = _TTFont("output_font/TamilHandwritten.ttf")
-            _glyphs = len(_t.getGlyphOrder())
-            _t.close()
-            print(f"Post-build validation: {_glyphs} glyphs found.")
-        except Exception as _e:
-            return JSONResponse(status_code=500, content={"error": f"Font validation failed: {str(_e)}"})
+        # Validation
+        font_path = "output_font/TamilHandwritten.ttf"
+        if not os.path.exists(font_path):
+            return JSONResponse(status_code=500, content={"error": "Font file was not created by the builder."})
             
-        try:
-            os.makedirs("public", exist_ok=True)
-            shutil.copy("output_font/TamilHandwritten.ttf", "public/TamilHandwritten.ttf")
-        except: pass
+        from fontTools.ttLib import TTFont as _TTFont
+        _t = _TTFont(font_path)
+        _glyphs = len(_t.getGlyphOrder())
+        _t.close()
             
         base_url = str(request.base_url).rstrip("/")
         if "render.com" in base_url:
             base_url = base_url.replace("http://", "https://")
             
-        return {"fontUrl": f"{base_url}/api/fonts/TamilHandwritten.ttf", "fontName": "TamilHand-Final"}
+        return {
+            "fontUrl": f"{base_url}/api/fonts/TamilHandwritten.ttf", 
+            "fontName": "TamilHand-Final",
+            "count": _glyphs
+        }
 
     except Exception as e:
-        print(f"CRITICAL ERROR: {str(e)}")
+        print(f"API ERROR: {str(e)}")
         import traceback; traceback.print_exc()
-        return JSONResponse(status_code=500, content={"error": f"Internal Server Error: {str(e)}"})
+        return JSONResponse(status_code=500, content={"error": f"Backend Error: {str(e)}"})
+
 
 
 @app.get("/api/fonts/{filename}")
