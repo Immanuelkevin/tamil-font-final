@@ -15,3 +15,16 @@ node_modules
 .next/
 .DS_Store
 .vercel
+
+# Python & Build
+__pycache__/
+*.pyc
+extracted_images/
+output_font/
+temp_upload.png
+template_hidden.png
+debug_render.png
+
+# Fonts
+*.ttf
+!Tamil.ttf

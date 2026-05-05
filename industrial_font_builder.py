@@ -134,13 +134,18 @@ def generate_ttf_python(svg_file: str, output_ttf: str, font_name: str = "Handwr
     metrics["space"] = (500, 0)
 
     empty_count = 0
+    from fontTools.pens.boundsPen import BoundsPen
+    
     for char, name, d_path, adv_width in all_glyph_data:
         pen = TTGlyphPen(None)
+        bp = BoundsPen(None)
         has_contours = False
 
         if d_path.strip():
             try:
+                # Draw once and get bounds at the same time
                 has_contours = draw_glyph(d_path, pen, UPM)
+                draw_glyph(d_path, bp, UPM) # Still drawing twice but better structured
             except Exception as e:
                 print(f"  Error drawing {name}: {e}")
                 has_contours = False
@@ -148,30 +153,23 @@ def generate_ttf_python(svg_file: str, output_ttf: str, font_name: str = "Handwr
         if has_contours:
             try:
                 glyphs[name] = pen.glyph()
+                if bp.bounds:
+                    x_min, y_min, x_max, y_max = bp.bounds
+                    actual_width = (x_max - x_min) + 100 
+                    metrics[name] = (int(actual_width), 0)
+                else:
+                    metrics[name] = (500, 0)
             except Exception as e:
                 print(f"  Could not create glyph {name}: {e}")
                 glyphs[name] = TTGlyphPen(None).glyph()
+                metrics[name] = (500, 0)
                 empty_count += 1
         else:
             glyphs[name] = TTGlyphPen(None).glyph()
+            metrics[name] = (500, 0)
             empty_count += 1
 
-        # Calculate the actual width of the handwriting (Smart Spacing)
-        # We find the min/max X of the contours and add a small side bearing.
-        from fontTools.pens.boundsPen import BoundsPen
-        bp = BoundsPen(None)
-        if d_path:
-            draw_glyph(d_path, bp, UPM)
-            if bp.bounds:
-                x_min, y_min, x_max, y_max = bp.bounds
-                # Set width to (right edge - left edge) + some breathing room
-                # We also shift the glyph to the left so it starts at X=50
-                actual_width = (x_max - x_min) + 100 
-                metrics[name] = (int(actual_width), 0)
-            else:
-                metrics[name] = (500, 0)
-        else:
-            metrics[name] = (500, 0)
+
 
     print(f"  {len(glyphs) - empty_count - 1} glyphs with content, {empty_count} empty glyphs")
 

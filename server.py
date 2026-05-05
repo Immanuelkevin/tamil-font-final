@@ -19,10 +19,6 @@ except ImportError:
 
 app = FastAPI()
 
-@app.get("/")
-async def root():
-    return {"status": "ok", "message": "Tamil Handwriting API is running"}
-
 # Allow CORS for Next.js frontend
 app.add_middleware(
     CORSMiddleware,
@@ -88,7 +84,7 @@ tamil_chars = [
     'ன', 'னா', 'னி', 'னீ', 'னு', 'னூ', 'னெ', 'னே', 'னை', 'னொ', 'னோ', 'னௌ',
 ]
 
-# Prefer local Tamil font if present (crucial for Linux servers like Render)
+# Prefer local Tamil font if present
 if os.path.exists("Tamil.ttf"):
     FONT_PATH = "Tamil.ttf"
 elif os.path.exists("C:\\Windows\\Fonts\\latha.ttf"):
@@ -97,6 +93,27 @@ elif os.path.exists("C:\\Windows\\Fonts\\Nirmala.ttc"):
     FONT_PATH = "C:\\Windows\\Fonts\\Nirmala.ttc"
 else:
     FONT_PATH = "C:\\Windows\\Fonts\\arial.ttf"
+
+def get_template_positions(chars_to_use=None):
+    if chars_to_use is None:
+        chars_to_use = tamil_chars
+        
+    x_start = 50
+    y_start = 50
+    box_size = 100
+    spacing = 50
+    image_width = 1000
+    
+    x, y = x_start, y_start
+    positions = {}
+    for char in chars_to_use:
+        box_coords = (x, y, x + box_size, y + box_size)
+        positions[char] = box_coords
+        x += box_size + spacing
+        if x > image_width - box_size - spacing:
+            x = x_start
+            y += box_size + spacing + 50
+    return positions
 
 def create_template_image(output_path, chars_to_use=None):
     if chars_to_use is None:
@@ -109,37 +126,20 @@ def create_template_image(output_path, chars_to_use=None):
     template_image = Image.new("RGB", (image_width, image_height), "white")
     draw = ImageDraw.Draw(template_image)
     try:
-        # index=0 ensures first face is loaded from .ttc collections
         font = ImageFont.truetype(FONT_PATH, font_size, index=0)
         font_small = ImageFont.truetype(FONT_PATH, 18, index=0)
     except IOError:
         font = ImageFont.load_default()
         font_small = font
 
-    x_start = 50
-    y_start = 50
-    box_size = 100
-    spacing = 50
-    
-    x, y = x_start, y_start
-    positions = {}
+    positions = get_template_positions(chars_to_use)
 
-    for idx, char in enumerate(chars_to_use, start=1):
-        # NFC normalization ensures split vowels (ொ ோ ௌ) are in precomposed form
+    for idx, (char, box_coords) in enumerate(positions.items(), start=1):
+        x, y = box_coords[0], box_coords[1]
         display_char = unicodedata.normalize('NFC', char)
-        # Draw box number (small, top-left corner)
         draw.text((x + 4, y + 4), str(idx), fill="#aaaaaa", font=font_small)
-        # Draw the Tamil character label above the box
         draw.text((x + 20, y - font_size - 8), display_char, fill="black", font=font)
-        box_coords = (x, y, x + box_size, y + box_size)
-        # Use light grey so the cv2 threshold of 150 completely ignores the border!
         draw.rectangle(box_coords, outline="#e0e0e0")
-        positions[char] = box_coords
-        
-        x += box_size + spacing
-        if x > image_width - box_size - spacing:
-            x = x_start
-            y += box_size + spacing + 50
 
     template_image.save(output_path)
     return positions
@@ -147,7 +147,6 @@ def create_template_image(output_path, chars_to_use=None):
 def extract_and_vectorize(filled_image_path, positions):
     from itertools import cycle
     img = Image.open(filled_image_path)
-    
     image_width = 1000
     
     if img.width != image_width:
@@ -168,23 +167,21 @@ def extract_and_vectorize(filled_image_path, positions):
     <missing-glyph horiz-adv-x="1000" />
 """
     
-    for char, pos in positions.items():
-        # Balanced padding to avoid cropping the tops of your handwriting
+    total_chars = len(positions)
+    print(f"Starting extraction for {total_chars} characters...")
+    
+    for i, (char, pos) in enumerate(positions.items()):
+        if i % 50 == 0:
+            print(f"Processing character {i}/{total_chars}...")
+            
         pad_side = 5
-        pad_top = 8  # Reduced from 22 to fix "improper cropping"
+        pad_top = 8
         clean_pos = (pos[0] + pad_side, pos[1] + pad_top, pos[2] - pad_side, pos[3] - 2)
         crop = img.crop(clean_pos)
         
-        char_hex = "_".join([hex(ord(c))[2:].upper() for c in char])
-        char_name = f"uni{char_hex}"
-        png_path = f"extracted_images/{char_name}.png"
-        crop.save(png_path)
-        
-        cv_img = cv2.imread(png_path, cv2.IMREAD_GRAYSCALE)
-        # Use 220 to ensure light blue/pencil handwriting is captured properly
+        cv_img = cv2.cvtColor(np.array(crop), cv2.COLOR_RGB2GRAY)
         _, thresh = cv2.threshold(cv_img, 220, 255, cv2.THRESH_BINARY_INV)
         
-        # Erase the outer 2 pixels strictly to prevent border bleed
         thresh[0:2, :] = 0
         thresh[-2:, :] = 0
         thresh[:, 0:2] = 0
@@ -199,19 +196,16 @@ def extract_and_vectorize(filled_image_path, positions):
         d_all = ""
         for cnt in contours:
             if len(cnt) > 2:
-                # The ultimate geometric grid box mathematically infallible filter!
-                # If a shape is practically a perfect square/rectangle, its extent is ~0.95+
-                # Handwriting (even circles) naturally hits ~0.75 max
                 x_b, y_b, w_b, h_b = cv2.boundingRect(cnt)
                 rect_area = w_b * h_b
                 if rect_area > 0:
                     extent = cv2.contourArea(cnt) / rect_area
                     if extent > 0.85 and w_b > 20 and h_b > 20:
-                        continue # Perfect geometric box erased!
+                        continue 
                     
                 pts = cnt.reshape(-1, 2)
                 start_x = int(pts[0][0] * scale_x)
-                start_y = int(1000 - (pts[0][1] * scale_y)) # Use 1000 for full em
+                start_y = int(1000 - (pts[0][1] * scale_y))
                 d_all += f"M{start_x} {start_y} "
                 
                 for pt in pts[1:]:
@@ -219,12 +213,13 @@ def extract_and_vectorize(filled_image_path, positions):
                     pt_y = int(1000 - (pt[1] * scale_y))
                     d_all += f"L{pt_x} {pt_y} "
                 d_all += "Z "
-                
+        
+        char_hex = "_".join([hex(ord(c))[2:].upper() for c in char])
+        char_name = f"uni{char_hex}"
         svg_font_content += f'    <glyph unicode="{char}" glyph-name="{char_name}" d="{d_all.strip()}" horiz-adv-x="1000" />\n'
         extracted_paths[char] = d_all.strip()
         
     synthesized_marks = [
-        # format: (unicode_char, glyph_name, path, advance_width)
         ("்", "uni0BCD", "M -550 700 C -600 700, -600 800, -550 800 C -500 800, -500 700, -550 700 Z", 0),
         ("ா", "uni0BBE", extracted_paths.get('ர', ''), 1000),
         ("ி", "uni0BBF", "M -200 600 C -200 1000, -700 1000, -700 600 L -600 600 C -600 850, -300 850, -300 600 Z", 0),
@@ -243,23 +238,20 @@ def extract_and_vectorize(filled_image_path, positions):
         if path:
             svg_font_content += f'    <glyph unicode="{uni}" glyph-name="{name}" d="{path.strip()}" horiz-adv-x="{width}" />\n'
 
-    # CRITICAL: Add a SPACE glyph and Punctuation so Word doesn't fallback!
+    # SPACE and Punctuation
     svg_font_content += '    <glyph unicode=" " glyph-name="space" d="" horiz-adv-x="500" />\n'
-    
     punctuation = ".,!?;:'\"-()[]"
     for punct, (tamil_char, _) in zip(punctuation, cycle(positions.items())):
         glyph_path = extracted_paths.get(tamil_char, "")
         if glyph_path:
             svg_font_content += f'    <glyph unicode="{punct}" glyph-name="punct_{ord(punct)}" d="{glyph_path}" horiz-adv-x="1000" />\n'
 
-    # LATIN FALLBACK: Map English characters (a-z, A-Z) to the 31 base handwritten symbols
-    # This ensures "The quick brown fox" in Windows Font Viewer shows your handwriting!
+    # LATIN FALLBACK
     latin_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ1234567890"
     for latin_char, (tamil_char, _) in zip(latin_chars, cycle(positions.items())):
-        char_hex = hex(ord(latin_char))[2:].upper()
         glyph_path = extracted_paths.get(tamil_char, "")
         if glyph_path:
-            svg_font_content += f'    <glyph unicode="{latin_char}" glyph-name="lat{char_hex}" d="{glyph_path}" horiz-adv-x="1000" />\n'
+            svg_font_content += f'    <glyph unicode="{latin_char}" glyph-name="lat{hex(ord(latin_char))[2:].upper()}" d="{glyph_path}" horiz-adv-x="1000" />\n'
 
     svg_font_content += """  </font>
 </defs>
@@ -287,9 +279,12 @@ legacy_30_chars = [
 ]
 
 # --- API Endpoints ---
+@app.get("/")
+async def root():
+    return {"status": "ok", "message": "Tamil Handwriting API is running"}
+
 @app.get("/api/template")
 async def get_template():
-    # Serve the blank template (generated from temp sample.png) directly
     if os.path.exists("blank_template.png"):
         return FileResponse("blank_template.png", media_type="image/png", filename="tamil-font-template.png")
     elif os.path.exists("temp sample.png"):
@@ -304,44 +299,46 @@ async def generate_font(request: Request, template: UploadFile = File(...)):
         f.write(await template.read())
         
     img_check = Image.open("temp_upload.png")
-    # New full template (247 chars) is much taller; legacy was < 2000px
     if img_check.height < 2000:
         actual_chars = legacy_30_chars
     else:
         actual_chars = tamil_chars
         
-    positions = create_template_image("template_hidden.png", actual_chars)
+    positions = get_template_positions(actual_chars)
+    print(f"Extracting characters from uploaded template...")
     success = extract_and_vectorize("temp_upload.png", positions)
     
     if not success:
         return JSONResponse(status_code=400, content={"error": "Invalid template image uploaded."})
         
+    print("Building TTF font...")
     font_success = build_font()
     if not font_success:
         return JSONResponse(status_code=500, content={"error": "Error compiling font."})
     
-    # Validate the generated font file immediately
+    # Validate the generated font file
     try:
-        import importlib
         from fontTools.ttLib import TTFont as _TTFont
         _t = _TTFont("output_font/TamilHandwritten.ttf")
         _glyphs = len(_t.getGlyphOrder())
-        _has_dsig = 'DSIG' in _t
         _t.close()
-        print(f"Post-build validation: {_glyphs} glyphs, DSIG={_has_dsig}")
-        if not _has_dsig or _glyphs < 5:
-            print("WARNING: Generated font failed validation! Using last good file as fallback.")
+        print(f"Post-build validation: {_glyphs} glyphs found.")
     except Exception as _e:
-        print(f"Post-build validation ERROR: {_e} - font is corrupt!")
-        return JSONResponse(status_code=500, content={"error": f"Generated font is not valid: {str(_e)}"})
+        print(f"Post-build validation ERROR: {_e}")
+        return JSONResponse(status_code=500, content={"error": f"Generated font is corrupt: {str(_e)}"})
         
-    # CRITICAL: Copy to public folder so Next.js can serve it!
+    # Copy to public folder
     try:
-        shutil.copy("output_font/TamilHandwritten.ttf", "public/TamilHandWritten.ttf")
+        os.makedirs("public", exist_ok=True)
+        shutil.copy("output_font/TamilHandwritten.ttf", "public/TamilHandwritten.ttf")
+        print("Font copied to public/TamilHandwritten.ttf")
     except Exception as e:
         print(f"Warning: Failed to copy font to public: {e}")
         
     base_url = str(request.base_url).rstrip("/")
+    if "render.com" in base_url and not base_url.startswith("https"):
+        base_url = base_url.replace("http://", "https://")
+        
     return {"fontUrl": f"{base_url}/api/fonts/TamilHandwritten.ttf", "fontName": "TamilHand-Final"}
 
 @app.get("/api/fonts/{filename}")
@@ -368,8 +365,6 @@ async def save_font(request: SaveFontRequest):
     try:
         db = get_db_connection()
         fonts_collection = db['fonts']
-        
-        # Read the generated font off disk
         font_path = "output_font/TamilHandwritten.ttf"
         if not os.path.exists(font_path):
             return JSONResponse(status_code=404, content={"error": "Font file not found on disk"})
